@@ -173,6 +173,9 @@ private fun App(client: DaemonClient, scanAtStart: Boolean, theme: String, setTh
                 }
                 "unpairedByPc" -> Toast.makeText(ctx, "「${ev.optString("name")}」已移除这台手机", Toast.LENGTH_LONG).show()
                 "fileFailed" -> Toast.makeText(ctx, "${ev.optString("name")}：${ev.optString("reason")}", Toast.LENGTH_SHORT).show()
+                "relayLogin" -> openRelayLogin(ctx, ev.optString("url"))
+                "relayLoggedIn" -> Toast.makeText(ctx, "已登录 ${ev.optString("user")}", Toast.LENGTH_SHORT).show()
+                "relayLoginFailed" -> Toast.makeText(ctx, ev.optString("reason"), Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -728,6 +731,9 @@ private fun SettingsScreen(
                     "Android 12+ 读取剪贴板时系统会弹提示；这是系统级开关") { set("hideAccessToast", it) }
             }
 
+            val relay = (conn as? DaemonClient.Conn.Running)?.status?.optJSONObject("relay")
+            if (relay != null) RelaySection(relay, s.optBoolean("relayEnabled", true), client) { set("relayEnabled", it) }
+
             SectionLabel("短信与通知")
             Group {
                 ToggleRow("验证码同步到电脑", s.optBoolean("syncSmsCodes", true),
@@ -813,6 +819,56 @@ private fun SettingsScreen(
             text = { Text("剪贴板和文件将不再同步。", color = p.muted) },
             confirmButton = { TextButton({ confirmStop = false; client.cmd("stop") }) { Text("停止", color = p.danger) } },
             dismissButton = { TextButton({ confirmStop = false }) { Text("取消", color = p.ink) } },
+            containerColor = p.surface,
+        )
+    }
+}
+
+private fun openRelayLogin(ctx: android.content.Context, url: String) {
+    if (!url.startsWith("https://")) return
+    runCatching { ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
+        .onFailure { Toast.makeText(ctx, "无法打开浏览器，请手动访问 $url", Toast.LENGTH_LONG).show() }
+}
+
+/** 在线中继: the copylee.cn login (device code, confirmed in the browser) and its switch. */
+@Composable
+private fun RelaySection(relay: JSONObject, enabled: Boolean, client: DaemonClient, setEnabled: (Boolean) -> Unit) {
+    val p = LocalPalette.current
+    val ctx = LocalContext.current
+    var confirmLogout by remember { mutableStateOf(false) }
+    val loggedIn = relay.optBoolean("loggedIn")
+    val login = relay.optJSONObject("login")
+    val problem = relay.optString("problem")
+    SectionLabel("在线中继")
+    Group {
+        when {
+            login != null -> {
+                ActionRow("请在打开的网页上确认登录", "核对网页上的登录码是 ${login.optString("code")}。点这里重新打开网页") {
+                    openRelayLogin(ctx, login.optString("url"))
+                }
+                Divider()
+                ActionRow("取消登录") { client.cmd("relayLoginCancel") }
+            }
+            loggedIn -> {
+                ActionRow("copylee.cn 账户", "已登录 ${relay.optString("user")}。点按退出") { confirmLogout = true }
+                Divider()
+                ToggleRow("启用在线中继", enabled,
+                    if (enabled) "电脑不在同一网络时，经 relay.copylee.cn 转发（端到端加密）。电脑上也要登录同一个账户"
+                    else "已关闭：只在局域网内同步") { setEnabled(it) }
+            }
+            else -> ActionRow(
+                "登录 copylee.cn 账户",
+                problem.ifEmpty { "登录后，电脑不在同一网络时也能同步，经 relay.copylee.cn 转发，内容端到端加密。电脑上也要登录同一个账户" },
+            ) { client.cmd("relayLogin") }
+        }
+    }
+    if (confirmLogout) {
+        AlertDialog(
+            onDismissRequest = { confirmLogout = false },
+            title = { Text("退出 copylee.cn 账户？") },
+            text = { Text("之后只能在同一局域网内同步。", color = p.muted) },
+            confirmButton = { TextButton({ confirmLogout = false; client.cmd("relayLogout") }) { Text("退出", color = p.danger) } },
+            dismissButton = { TextButton({ confirmLogout = false }) { Text("取消", color = p.ink) } },
             containerColor = p.surface,
         )
     }

@@ -1,0 +1,17 @@
+[Unit]
+Description=SyncBoard relay reverse tunnel from xa to gz
+After=network-online.target syncboard-relay.service
+Wants=network-online.target
+
+[Service]
+User=relay-tunnel
+ExecStart=/usr/bin/ssh -NT -i /var/lib/relay-tunnel/id_ed25519 -o UserKnownHostsFile=/var/lib/relay-tunnel/known_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 -o ServerAliveCountMax=3 -R 127.0.0.1:18082:127.0.0.1:18090 relay-tunnel@YOUR_GZ_SSH_HOST
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

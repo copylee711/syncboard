@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use syncboard_core::relay::{self, RelayClient};
 use syncboard_core::sync::ClipSync;
 use syncboard_core::{Engine, Event, PORT};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -45,6 +46,9 @@ struct App {
     wifi_pairing: Mutex<Option<(String, Arc<Mutex<Option<adb::PairHint>>>)>>,
     /// The file manager's transfers.
     queue: files::Queue,
+    relay: Arc<RelayClient>,
+    /// A browser login to copylee.cn in progress: its code, page, and a cancel flag.
+    relay_login: Mutex<Option<(String, String, Arc<AtomicBool>)>>,
 }
 
 type St<'a> = tauri::State<'a, App>;
@@ -119,7 +123,99 @@ fn state_json(st: &App) -> Value {
         "adb": adb.map(|p| p.display().to_string()),
         "transfers": *st.transfers.lock().unwrap(),
         "pairRequests": *st.pair_requests.lock().unwrap(),
+        "relay": relay_json(st),
     })
+}
+
+fn relay_json(st: &App) -> Value {
+    let account = st.engine.with_store(|s| s.config.relay.clone());
+    let (state, detail) = st.relay.status();
+    let login = st.relay_login.lock().unwrap().as_ref().map(|(code, url, _)| json!({"code": code, "url": url}));
+    json!({"loggedIn": account.token.is_some(), "user": account.user, "state": state, "detail": detail, "login": login})
+}
+
+// ---------- online relay (copylee.cn login) ----------
+
+#[tauri::command]
+async fn relay_login(app: AppHandle, st: St<'_>) -> Result<(), String> {
+    if let Some((_, url, _)) = st.relay_login.lock().unwrap().as_ref() {
+        system::open_url(url);
+        return Ok(());
+    }
+    let start = relay::login_start(&st.engine.device_name()).await.map_err(|e| e.to_string())?;
+    let field = |k: &str| start.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    let (device_code, code, url) = (field("device_code"), field("user_code"), field("url"));
+    if device_code.is_empty() || !url.starts_with("https://") {
+        return Err("中继返回的登录信息无效".into());
+    }
+    let interval = start.get("interval").and_then(Value::as_u64).unwrap_or(3).clamp(1, 10);
+    let expires = start.get("expires_in").and_then(Value::as_u64).unwrap_or(600).min(1800);
+    let cancel = Arc::new(AtomicBool::new(false));
+    *st.relay_login.lock().unwrap() = Some((code, url.clone(), cancel.clone()));
+    system::open_url(&url);
+    notify_ui(&app, "state", state_json(&st));
+    tauri::async_runtime::spawn(async move {
+        let deadline = std::time::Instant::now() + Duration::from_secs(expires);
+        let outcome = loop {
+            tokio::time::sleep(Duration::from_secs(interval)).await;
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if std::time::Instant::now() > deadline {
+                break Err("登录已超时，请重新登录".to_string());
+            }
+            match relay::login_poll(&device_code).await {
+                Ok(None) => {}
+                Ok(Some(done)) => break Ok(done),
+                // A network hiccup: keep trying until the code expires.
+                Err(e) if e.to_string().contains("中继") || e.to_string().contains("连接") => {}
+                Err(e) => break Err(e.to_string()),
+            }
+        };
+        let st = app.state::<App>();
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        *st.relay_login.lock().unwrap() = None;
+        match outcome {
+            Ok((token, user)) => {
+                st.engine.with_store(|s| {
+                    s.config.relay.token = Some(token);
+                    s.config.relay.user = Some(user.clone());
+                    let _ = s.save();
+                });
+                st.relay.refresh();
+                notify_ui(&app, "toast", json!({"text": format!("已登录 {user}")}));
+            }
+            Err(e) => notify_ui(&app, "toast", json!({"text": e, "kind": "error"})),
+        }
+        notify_ui(&app, "state", state_json(&st));
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn relay_login_cancel(app: AppHandle, st: St) {
+    if let Some((_, _, cancel)) = st.relay_login.lock().unwrap().take() {
+        cancel.store(true, Ordering::Relaxed);
+    }
+    notify_ui(&app, "state", state_json(&st));
+}
+
+#[tauri::command]
+async fn relay_logout(app: AppHandle, st: St<'_>) -> Result<(), String> {
+    let token = st.engine.with_store(|s| {
+        let t = s.config.relay.token.take();
+        s.config.relay.user = None;
+        let _ = s.save();
+        t
+    });
+    st.relay.refresh();
+    notify_ui(&app, "state", state_json(&st));
+    if let Some(t) = token {
+        relay::logout(&t).await;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -363,6 +459,7 @@ fn set_settings(app: AppHandle, st: St, patch: Value) -> Result<(), String> {
         s.config.settings = serde_json::from_value(cur).map_err(|e| e.to_string())?;
         s.save().map_err(|e| e.to_string())
     })?;
+    st.relay.refresh();
     notify_ui(&app, "state", state_json(&st));
     Ok(())
 }
@@ -492,7 +589,8 @@ fn update_tray(app: &AppHandle) {
 }
 
 fn on_engine_event(app: &AppHandle, ev: Event) {
-    let st = app.state::<App>();
+    // The relay reports its state as soon as it starts, before the app state exists.
+    let Some(st) = app.try_state::<App>() else { return };
     let v = serde_json::to_value(&ev).unwrap_or(Value::Null);
     match &ev {
         Event::AdbPairHint { name, ip, pair_port, connect_port } => {
@@ -530,8 +628,10 @@ fn on_engine_event(app: &AppHandle, ev: Event) {
                 c.store(true, Ordering::Relaxed);
             }
             setup_event(app, "done", &format!("已与「{name}」配对"));
+            st.relay.refresh();
         }
         Event::OpenUrl { url, .. } => system::open_url(url),
+        Event::RelayStatus { .. } => notify_ui(app, "state", state_json(&st)),
         Event::PhoneNotification { pkg, app: name, title, text, .. } => {
             {
                 let mut seen = st.notif_apps.lock().unwrap();
@@ -801,19 +901,21 @@ fn main() {
             files::local_delete, files::local_open, files::local_reveal, files::local_paste, files::phone_fs,
             files::phone_list, files::phone_thumb, files::phone_open, files::queue_state, files::queue_add,
             files::queue_cancel, files::queue_clear, clip_history, clip_recopy, clip_history_clear, transfers_clear, set_alias, pick_download_dir, test_notification, notif_apps, set_app_muted,
-            osfiles::stage_phone, osfiles::os_copy, osfiles::os_drag, osfiles::os_clip_files
+            osfiles::stage_phone, osfiles::os_copy, osfiles::os_drag, osfiles::os_clip_files,
+            relay_login, relay_login_cancel, relay_logout
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
             app.manage(osfiles::Staged::default());
             std::thread::spawn(osfiles::clean_old);
-            let (engine, sync) = tauri::async_runtime::block_on(async {
+            let (engine, sync, relay) = tauri::async_runtime::block_on(async {
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
                 let engine = Engine::start(&config_dir(), PORT, tx).await?;
                 engine.set_fs_host(Arc::new(pcfs_host::WinFsHost));
                 let h = handle.clone();
                 let sync = syncboard_core::sync::start(engine.clone(), rx, move |ev| on_engine_event(&h, ev));
-                Ok::<_, anyhow_like::Error>((engine, sync))
+                let relay = RelayClient::start(engine.clone());
+                Ok::<_, anyhow_like::Error>((engine, sync, relay))
             })
             .map_err(|e| format!("无法启动：{e}（端口 {PORT} 是否被占用？）"))?;
             app.manage(App {
@@ -827,6 +929,8 @@ fn main() {
                 hotspot_ours: AtomicBool::new(false),
                 wifi_pairing: Mutex::new(None),
                 queue: files::Queue::default(),
+                relay,
+                relay_login: Mutex::new(None),
             });
             build_tray(app)?;
             update_tray(app.handle());

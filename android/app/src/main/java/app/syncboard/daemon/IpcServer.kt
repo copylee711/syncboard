@@ -24,7 +24,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  * 127.0.0.1:[PORT]. Callers are identified by the uid that owns their socket in
  * /proc/net/tcp*: only the SyncBoard app and shell/root may talk to the daemon.
  *
- * Requests: {"cmd": status|pairQr|pairCode|unpair|settings|discover|reconnect|wakeInfo|imageFolders|notif|openOnPc|selfUpdate|stop, ...}
+ * Requests: {"cmd": status|pairQr|pairCode|unpair|settings|discover|reconnect|wakeInfo|imageFolders|notif|openOnPc|selfUpdate|stop|relayLogin|relayLoginCancel|relayLogout, ...}
  * Two connection types carry raw bytes after their first frame:
  *  - {"cmd":"sendFile",name,size,pc?} then `size` bytes, streamed to the PC;
  *  - {"cmd":"getClip",name} answered with {"size"} then the clipboard image bytes;
@@ -154,6 +154,9 @@ class IpcServer private constructor(private val server: ServerSocket, private va
             "unpair" -> engine.unpair(req.getString("id"))
             "settings" -> engine.updateSettings(req.getJSONObject("settings"))
             "reconnect" -> engine.reconnect()
+            "relayLogin" -> engine.relayLoginStart()
+            "relayLoginCancel" -> engine.relayLoginCancel()
+            "relayLogout" -> engine.relayLogout()
             "revokeClient" -> engine.revoke(req.getString("pkg"))
             "wakeInfo" -> writePlain(out, engine.wakeInfo())
             "discover" -> Thread {

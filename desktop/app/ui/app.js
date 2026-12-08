@@ -115,8 +115,46 @@ function render() {
   $("adbPath").textContent = s.adb ? `adb：${s.adb}` : "未找到 adb";
   $("ips").textContent = s.ips.join(" 或 ") || "（未检测到局域网地址）";
 
+  renderRelay(s.relay);
+
   if (s.pairRequests.length && !currentReq) showPairRequest(s.pairRequests[0]);
 }
+
+const RELAY_STATES = {
+  off: "",
+  connecting: "正在连接中继…",
+  online: "已连接中继：手机不在同一网络时也能同步",
+  error: "暂时连不上中继，稍后自动重试",
+  signedOut: "登录已失效，请重新登录",
+};
+
+function renderRelay(r) {
+  $("relayLogin").hidden = r.loggedIn;
+  $("relayLogout").hidden = !r.loggedIn;
+  $("relayLogin").textContent = r.login ? "打开网页" : "登录";
+  $("relaySub").textContent = r.loggedIn
+    ? `已登录 ${r.user || ""}`
+    : "登录后，手机不在同一局域网时经 relay.copylee.cn 转发，内容端到端加密。手机上也要登录同一个账户";
+  $("relayCodeRow").hidden = !r.login;
+  if (r.login) $("relayCode").textContent = r.login.code;
+  $("relaySwitchRow").hidden = !r.loggedIn;
+  let status = RELAY_STATES[r.state] ?? "";
+  if (r.loggedIn && state.settings.relay_enabled && r.state === "off") status = "配对手机后自动连接";
+  if (r.state === "error" && r.detail) status = `${status}（${r.detail}）`;
+  if (r.state === "signedOut" && r.detail) status = r.detail;
+  $("relayStatus").textContent = r.loggedIn && !state.settings.relay_enabled ? "已关闭：只在局域网内同步" : status;
+  if (!r.loggedIn && r.state === "signedOut") $("relaySub").textContent = "中继登录已失效（可能修改了密码，或在网页上退出了这台设备），请重新登录";
+}
+
+$("relayLogin").onclick = () => call("relay_login");
+$("relayOpen").onclick = (e) => {
+  e.preventDefault();
+  call("relay_login");
+};
+$("relayCancel").onclick = () => call("relay_login_cancel");
+$("relayLogout").onclick = () => {
+  if (confirm("退出 copylee.cn 账户？之后只能在同一局域网内同步。")) call("relay_logout");
+};
 
 function renderTransfers() {
   const list = state.transfers;

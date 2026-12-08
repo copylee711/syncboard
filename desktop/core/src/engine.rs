@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot};
 
@@ -76,12 +76,19 @@ pub enum Event {
     Sms { peer: String, from: Option<String>, body: Option<String>, code: Option<String>, source: Option<String> },
     /// A notification from an app on the phone (protocol §10, 手机通知同步).
     PhoneNotification { peer: String, pkg: String, app: String, title: String, text: String },
+    /// The online relay's state changed: `off`, `connecting`, `online`, `error` or
+    /// `signedOut` (the login was revoked; the user has to sign in again).
+    RelayStatus { state: String, detail: String },
 }
+
+/// Shown as a connected phone's address when its session runs through the relay.
+pub const RELAYED: &str = "中继";
 
 struct Session {
     gen: u64,
     name: String,
-    addr: SocketAddr,
+    /// The phone's IP, or [`RELAYED`].
+    addr: String,
     tx: mpsc::Sender<Message>,
     /// A file-manager app (TwinFile), not the SyncBoard phone service: no clipboard.
     files_only: bool,
@@ -239,7 +246,7 @@ impl Engine {
             .lock()
             .unwrap()
             .iter()
-            .map(|(id, s)| (id.clone(), s.name.clone(), s.addr.ip().to_string()))
+            .map(|(id, s)| (id.clone(), s.name.clone(), s.addr.clone()))
             .collect()
     }
 
@@ -472,7 +479,7 @@ impl Engine {
         self.sessions.lock().unwrap().get(peer).map(|s| s.tx.clone())
     }
 
-    fn emit(&self, e: Event) {
+    pub(crate) fn emit(&self, e: Event) {
         match &e {
             Event::FileDone { id, path, .. } => self.finish(id, Ok(path.as_ref().map(PathBuf::from))),
             Event::FileFailed { id, reason, .. } => self.finish(id, Err(reason.clone())),
@@ -498,7 +505,7 @@ impl Engine {
         let first = tokio::time::timeout(Duration::from_secs(10), read_plain(&mut stream)).await??;
         match first.get("t").and_then(Value::as_str) {
             Some("pair") => self.handle_pair(stream, first).await,
-            Some("hello") => self.handle_session(stream, addr, first).await,
+            Some("hello") => self.handle_session(stream, Some(addr), first).await,
             Some("adb_wake") => self.handle_wake(stream, addr, first).await,
             Some("adb_pair") => {
                 let port = |k: &str| first.get(k).and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok());
@@ -508,6 +515,19 @@ impl Engine {
                 write_plain(&mut stream, &json!({"t":"ok"})).await
             }
             other => bail!("unexpected first frame {other:?}"),
+        }
+    }
+
+    /// Serves a stream that came through the online relay: only sessions (§3), since
+    /// pairing and the adb helpers need the LAN.
+    pub async fn serve_relayed<S>(self: &Arc<Self>, mut stream: S) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let first = tokio::time::timeout(Duration::from_secs(15), read_plain(&mut stream)).await??;
+        match first.get("t").and_then(Value::as_str) {
+            Some("hello") => self.handle_session(stream, None, first).await,
+            other => bail!("relay: unexpected first frame {other:?}"),
         }
     }
 
@@ -617,7 +637,11 @@ impl Engine {
         Ok(())
     }
 
-    async fn handle_session(self: &Arc<Self>, mut stream: TcpStream, addr: SocketAddr, hello: Value) -> Result<()> {
+    /// `addr` is None for a session through the relay.
+    async fn handle_session<S>(self: &Arc<Self>, mut stream: S, addr: Option<SocketAddr>, hello: Value) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let peer_id = hello.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
         let nonce_c = B64.decode(hello.get("nonce").and_then(Value::as_str).unwrap_or_default())?;
         let Some(peer) = self.store.lock().unwrap().peer(&peer_id).cloned() else {
@@ -632,7 +656,7 @@ impl Engine {
             .await?;
         let psk = B64.decode(&peer.psk)?;
         let (c2s, s2c) = crypto::session_keys(&psk, &nonce_c, &nonce_s);
-        let (r, w) = stream.into_split();
+        let (r, w) = tokio::io::split(stream);
         let mut reader = SecureReader::new(r, RecordCipher::new(&c2s));
         let mut writer = SecureWriter::new(w, RecordCipher::new(&s2c));
 
@@ -658,18 +682,19 @@ impl Engine {
 
         let (tx, mut rx) = mpsc::channel::<Message>(32);
         let gen = self.next.fetch_add(1, Ordering::Relaxed);
+        let shown = addr.map_or_else(|| RELAYED.to_string(), |a| a.ip().to_string());
         self.sessions.lock().unwrap().insert(
             peer_id.clone(),
-            Session { gen, name: peer.display_name().to_string(), addr, tx: tx.clone(), files_only: peer.app.is_some() },
+            Session { gen, name: peer.display_name().to_string(), addr: shown.clone(), tx: tx.clone(), files_only: peer.app.is_some() },
         );
-        {
+        if let Some(addr) = addr {
             let mut s = self.store.lock().unwrap();
             if let Some(p) = s.config.peers.iter_mut().find(|p| p.id == peer_id) {
                 p.last_addr = Some(addr.ip().to_string());
             }
             let _ = s.save();
         }
-        self.emit(Event::PeerConnected { id: peer_id.clone(), name: peer.display_name().to_string(), addr: addr.ip().to_string() });
+        self.emit(Event::PeerConnected { id: peer_id.clone(), name: peer.display_name().to_string(), addr: shown });
 
         let writer_task = tokio::spawn(async move {
             let mut ping = tokio::time::interval(PING_EVERY);

@@ -65,6 +65,8 @@ class Settings(
      * service has to be restarted.
      */
     var autoDisableDevOptions: Boolean = true,
+    /** Reach PCs through the online relay when they aren't on this LAN (needs a login). */
+    var relayEnabled: Boolean = true,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("syncText", syncText).put("syncImages", syncImages)
@@ -72,6 +74,7 @@ class Settings(
         .put("hideAccessToast", hideAccessToast).put("copyScreenshots", copyScreenshots)
         .put("autoDisableDevOptions", autoDisableDevOptions)
         .put("syncSmsCodes", syncSmsCodes).put("syncSms", syncSms).put("syncNotifications", syncNotifications).put("copyCameraPhotos", copyCameraPhotos).put("copyFolders", JSONArray(copyFolders))
+        .put("relayEnabled", relayEnabled)
 
     fun update(o: JSONObject) {
         if (o.has("syncText")) syncText = o.getBoolean("syncText")
@@ -85,6 +88,7 @@ class Settings(
         if (o.has("syncSms")) syncSms = o.getBoolean("syncSms")
         if (o.has("syncNotifications")) syncNotifications = o.getBoolean("syncNotifications")
         if (o.has("copyCameraPhotos")) copyCameraPhotos = o.getBoolean("copyCameraPhotos")
+        if (o.has("relayEnabled")) relayEnabled = o.getBoolean("relayEnabled")
         o.optJSONArray("copyFolders")?.let { a -> copyFolders = List(a.length()) { a.getString(it) }.distinct() }
     }
 }
@@ -97,6 +101,9 @@ class Config private constructor(private val file: File) {
     val settings = Settings()
     /** Apps the user let use this daemon (TwinFile): package name -> uid at approval time. */
     val clients = mutableMapOf<String, Int>()
+    /** The copylee.cn login for the online relay, and "name · email" to show. */
+    var relayToken: String? = null
+    var relayUser: String? = null
 
     @Synchronized
     fun save() {
@@ -105,6 +112,7 @@ class Config private constructor(private val file: File) {
             .put("pcs", JSONArray(pcs.map { it.toJson() }))
             .put("settings", settings.toJson())
             .put("clients", JSONObject().also { o -> clients.forEach { (k, v) -> o.put(k, v) } })
+            .put("relayToken", relayToken ?: JSONObject.NULL).put("relayUser", relayUser ?: JSONObject.NULL)
         file.parentFile?.mkdirs()
         val tmp = File(file.path + ".tmp")
         tmp.writeText(o.toString(2))
@@ -139,6 +147,8 @@ class Config private constructor(private val file: File) {
                 o.optJSONArray("pcs")?.let { a -> for (i in 0 until a.length()) c.pcs.add(Pc.fromJson(a.getJSONObject(i))) }
                 o.optJSONObject("settings")?.let { c.settings.update(it) }
                 o.optJSONObject("clients")?.let { cl -> cl.keys().forEach { k -> c.clients[k] = cl.getInt(k) } }
+                c.relayToken = o.optString("relayToken").takeIf { it.isNotEmpty() && it != "null" }
+                c.relayUser = o.optString("relayUser").takeIf { it.isNotEmpty() && it != "null" }
             }
             c.save()
             return c

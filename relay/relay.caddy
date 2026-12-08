@@ -1,0 +1,15 @@
+# SyncBoard 在线中继。xa 的 relay-tunnel 把 127.0.0.1:18090 反向映射到本机 18082。
+# 长连接（Upgrade: syncboard-relay）原样转发；不经 ESA（DNS 记录为「仅 DNS」）。
+relay.copylee.cn {
+    import access_log relay
+    log_skip /healthz
+    reverse_proxy 127.0.0.1:18082 {
+        header_up X-Real-IP {remote_host}
+        # Caddy reload must not cut phones' long relay sessions short.
+        stream_close_delay 30m
+    }
+    handle_errors 502 503 504 {
+        header Content-Type "application/json; charset=utf-8"
+        respond `{"detail":"中继服务正在维护，请稍后再试"}` 503
+    }
+}

@@ -371,3 +371,54 @@ async fn device_browses_pc_files() {
     drop(r);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn relayed_streams_run_sessions_but_not_pairing() {
+    let dir = temp_dir();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let engine = Engine::start(&dir, 0, tx).await.unwrap();
+    let addr = format!("127.0.0.1:{}", engine.port());
+    let me = Identity { id: "phone-r".into(), name: "Relayed Phone".into() };
+    let p = client::parse_pair_uri(&engine.pairing_uri()).unwrap();
+    let (_, psk) = client::pair_qr(&addr, &me, &p.token).await.unwrap();
+
+    // Stand-in for the relay: every stream accepted here goes to serve_relayed.
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay.local_addr().unwrap().to_string();
+    let e = engine.clone();
+    tokio::spawn(async move {
+        loop {
+            let (s, _) = relay.accept().await.unwrap();
+            let e = e.clone();
+            tokio::spawn(async move {
+                let _ = e.serve_relayed(s).await;
+            });
+        }
+    });
+
+    // Pairing needs the LAN.
+    assert!(client::pair_qr(&relay_addr, &me, &engine.new_pairing_token(Duration::from_secs(60)).into_bytes()).await.is_err());
+
+    let (mut r, mut w) = client::connect_session(&relay_addr, &me, &psk).await.unwrap();
+    match next_event(&mut rx, |e| matches!(e, Event::PeerConnected { .. })).await {
+        Event::PeerConnected { addr, .. } => assert_eq!(addr, syncboard_core::engine::RELAYED),
+        _ => unreachable!(),
+    }
+    assert_eq!(engine.connected()[0].2, syncboard_core::engine::RELAYED);
+    // The paired address stays the LAN one.
+    assert_ne!(engine.peers()[0].last_addr.as_deref(), Some(syncboard_core::engine::RELAYED));
+
+    w.write(&Message::with_body(json!({"t":"clip.text","id":"r1","hash":"x"}), b"via relay".to_vec())).await.unwrap();
+    match next_event(&mut rx, |e| matches!(e, Event::Clip { .. })).await {
+        Event::Clip { content, .. } => assert_eq!(content, ClipContent::Text("via relay".into())),
+        _ => unreachable!(),
+    }
+    engine.send_clip(ClipContent::Text("back".into()));
+    loop {
+        let m = r.read().await.unwrap();
+        if m.kind() == "clip.text" {
+            assert_eq!(m.body, b"back");
+            break;
+        }
+    }
+}

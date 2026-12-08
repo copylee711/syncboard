@@ -313,3 +313,41 @@ shell-user rights without pairing again.
 | `{"cmd":"exec","argv":[…],"stdin"}` | `{"ok"}`, stdin chunks from the app when asked, stdout chunks, empty chunk, `{"exit","err"}` |
 
 The PC still decides about browsing (`allow_remote_browse`, §8.1).
+
+## 13. Online relay (relay.copylee.cn)
+
+When a phone can't reach its PC on the LAN, both can meet at `relay.copylee.cn`. The relay only
+splices two byte streams; the session on them is the ordinary one (§3), so it carries ciphertext
+it can't read or change. Pairing (§2), wake (§6) and the adb helpers stay LAN-only.
+
+Both sides sign in to the same copylee.cn account. Requests are HTTP/1.1 over TLS (no ALPN: the
+streams use `Upgrade`, which HTTP/2 doesn't have) with `Authorization: Bearer <token>`.
+
+**Login** (device code, confirmed in a browser):
+
+| Request | Reply |
+|---|---|
+| `POST /v1/login/start` `{name, platform}` | `{device_code, user_code, url, expires_in, interval}`; the app opens `url` (`https://copylee.cn/account?device=<user_code>`) |
+| `POST /v1/login/poll` `{device_code}` | 202 `{pending}` until the user allows it, then 200 `{token, user:{id,name,email}}`; 403 denied, 410 expired |
+| `POST /v1/logout` (bearer) | revokes the token |
+| `GET /v1/me` (bearer) | `{user, device, used_today, daily_limit}` |
+
+Tokens last until the user signs the device out in 账户设置 → SyncBoard 设备, changes the password,
+or the account is disabled. A refused token is answered with 401; the app then asks to sign in again.
+
+**Streams.** Each is `GET` with `Connection: Upgrade` and `Upgrade: syncboard-relay`; `101` makes
+the connection a raw byte stream, anything else is a JSON `{detail}` error.
+
+- PC: `GET /v1/listen?pc=<pcId>` while signed in and 在线中继 is on. The relay writes plain frames
+  (§1): `{"t":"incoming","conn"}` and `{"t":"ping"}` every 30 s, answered with `{"t":"pong"}`. A
+  newer `listen` for the same PC replaces the older one.
+- Phone: `GET /v1/connect?pc=<pcId>` after the LAN (known addresses, then discovery) fails. 404 =
+  the PC isn't listening under this account (retry after 30 s), 429 = a limit, 504 = the PC didn't accept.
+- PC, on `incoming`: `GET /v1/accept?conn=<id>`; after its `101` the relay answers the phone's
+  `101` and joins the two. The phone then runs §3 from `hello` as usual.
+
+While relayed, the phone checks the LAN every 45 s and drops the relay as soon as the PC answers
+there, so the connection goes back to direct. The PC shows the phone's address as `中继`.
+
+Limits per account (abuse guards): 20 GiB a day of relayed traffic, 8 listening PCs, 24 relayed
+sessions at once. Administrators have no daily limit.

@@ -248,6 +248,96 @@ class Engine(
         }
         return JSONObject().put("event", "status").put("deviceId", config.deviceId).put("name", config.name)
             .put("pcs", pcs).put("settings", config.settings.toJson()).put("clients", clients())
+            .put("relay", relayStatus())
+    }
+
+    // ---- online relay (protocol §13) ----
+
+    /** "signedOut" after the relay refused our login; cleared by signing in again. */
+    @Volatile private var relayProblem = ""
+    @Volatile private var relayLogin: JSONObject? = null
+    @Volatile private var relayLoginGen = 0
+
+    private fun relayStatus(): JSONObject = synchronized(config) {
+        JSONObject().put("loggedIn", config.relayToken != null).put("user", config.relayUser ?: "")
+            .put("problem", relayProblem).put("login", relayLogin ?: JSONObject.NULL)
+    }
+
+    /**
+     * Starts a browser login to copylee.cn (device code): emits {"event":"relayLogin","code","url"}
+     * for the app to open, then polls until the user confirms there.
+     */
+    fun relayLoginStart() = io.execute {
+        val gen = ++relayLoginGen
+        try {
+            val (st, body) = Relay.request("POST", "/v1/login/start", null,
+                JSONObject().put("name", config.name).put("platform", "android"))
+            if (st != 200) throw IOException(body.optString("detail").ifEmpty { "无法开始登录（$st）" })
+            val url = body.getString("url")
+            if (!url.startsWith("https://")) throw IOException("登录地址无效")
+            relayLogin = JSONObject().put("code", body.getString("user_code")).put("url", url)
+            emit(JSONObject().put("event", "relayLogin").put("code", body.getString("user_code")).put("url", url))
+            pushStatus()
+            val interval = body.optLong("interval", 3).coerceIn(1, 10) * 1000
+            val deadline = System.currentTimeMillis() + body.optLong("expires_in", 600).coerceAtMost(1800) * 1000
+            var failures = 0
+            while (gen == relayLoginGen) {
+                Thread.sleep(interval)
+                if (gen != relayLoginGen) return@execute
+                if (System.currentTimeMillis() > deadline) throw IOException("登录已超时，请重新登录")
+                val (code, r) = try {
+                    Relay.request("POST", "/v1/login/poll", null, JSONObject().put("device_code", body.getString("device_code")))
+                } catch (e: IOException) {
+                    if (++failures > 20) throw e
+                    continue
+                }
+                when (code) {
+                    202 -> {}
+                    200 -> {
+                        val user = r.optJSONObject("user")
+                        val name = user?.optString("name").orEmpty()
+                        val email = user?.optString("email").orEmpty()
+                        synchronized(config) {
+                            config.relayToken = r.getString("token")
+                            config.relayUser = if (name.isEmpty()) email else "$name · $email"
+                        }
+                        config.save()
+                        relayProblem = ""
+                        relayLogin = null
+                        relayRetryAt.clear()
+                        emit(JSONObject().put("event", "relayLoggedIn").put("user", config.relayUser))
+                        pushStatus()
+                        reconnect()
+                        return@execute
+                    }
+                    else -> throw IOException(r.optString("detail").ifEmpty { "登录失败（$code）" })
+                }
+            }
+        } catch (e: Exception) {
+            if (gen != relayLoginGen) return@execute
+            Log.w(TAG, "relay login: $e")
+            relayLogin = null
+            emit(JSONObject().put("event", "relayLoginFailed").put("reason", e.message ?: "登录失败"))
+            pushStatus()
+        }
+    }
+
+    fun relayLoginCancel() {
+        relayLoginGen++
+        relayLogin = null
+        pushStatus()
+    }
+
+    fun relayLogout() {
+        val token = synchronized(config) {
+            config.relayToken.also { config.relayToken = null; config.relayUser = null }
+        }
+        config.save()
+        relayProblem = ""
+        // Relayed sessions end; LAN ones stay.
+        sessions.values.filter { it.addr == Relay.SHOWN }.forEach { it.close() }
+        pushStatus()
+        if (token != null) io.execute { runCatching { Relay.request("POST", "/v1/logout", token, null) } }
     }
 
     private fun pushStatus() = emit(status())
@@ -271,6 +361,8 @@ class Engine(
         applyMediaSettings()
         if (smsBefore != (config.settings.syncSmsCodes to config.settings.syncSms)) applySmsSetting()
         if (notifBefore != config.settings.syncNotifications) applyNotifSetting()
+        if (!config.settings.relayEnabled) sessions.values.filter { it.addr == Relay.SHOWN }.forEach { it.close() }
+        else relayRetryAt.clear()
         pushStatus()
     }
 
@@ -548,6 +640,24 @@ class Engine(
                     }
                     // Nowhere answers as this PC, but its address does with another id.
                     if (backoff != 0L && wrongPc) state = "rejected"
+                    if (backoff != 0L && !wrongPc && running) {
+                        try {
+                            val s = connectRelay(pc)
+                            if (s != null) {
+                                connected = true
+                                state = "connected"
+                                backoff = 1_000L
+                                s.watchLan()
+                                s.readLoop()
+                            }
+                        } catch (e: UnknownDevice) {
+                            state = "rejected"
+                        } catch (e: KeyMismatch) {
+                            state = "keyMismatch"
+                        } catch (e: Exception) {
+                            Log.d(TAG, "relay ${pc.name}: $e")
+                        }
+                    }
                 }
                 val stuck = state == "rejected" || state == "keyMismatch"
                 if (!stuck) state = "connecting"
@@ -573,6 +683,47 @@ class Engine(
             sock.connect(InetSocketAddress(host, pc.port), 3000)
             sock.tcpNoDelay = true
             sock.keepAlive = true
+        } catch (e: Exception) {
+            runCatching { sock.close() }
+            throw e
+        }
+        return handshake(pc, sock, host)
+    }
+
+    /** When the relay may next be tried for a PC (it said the PC is offline, or failed). */
+    private val relayRetryAt = ConcurrentHashMap<String, Long>()
+
+    /** A session through the relay, or null when the relay isn't in use (off, no login, waiting). */
+    private fun connectRelay(pc: Pc): Session? {
+        val token = synchronized(config) { config.relayToken } ?: return null
+        if (!config.settings.relayEnabled || relayProblem.isNotEmpty()) return null
+        if (System.currentTimeMillis() < (relayRetryAt[pc.id] ?: 0L)) return null
+        val sock = try {
+            Relay.open("/v1/connect?pc=" + java.net.URLEncoder.encode(pc.id, "UTF-8"), token)
+        } catch (e: Relay.Refused) {
+            when (e.status) {
+                401 -> synchronized(config) {
+                    // Revoked (password changed, removed on the web): ask to sign in again.
+                    if (config.relayToken == token) { config.relayToken = null; config.save() }
+                    relayProblem = e.detail
+                }
+                404 -> relayRetryAt[pc.id] = System.currentTimeMillis() + 30_000
+                else -> relayRetryAt[pc.id] = System.currentTimeMillis() + 60_000
+            }
+            Log.d(TAG, "relay ${pc.name}: ${e.status} ${e.detail}")
+            pushStatus()
+            return null
+        } catch (e: IOException) {
+            relayRetryAt[pc.id] = System.currentTimeMillis() + 60_000
+            throw e
+        }
+        return handshake(pc, sock, Relay.SHOWN)
+    }
+
+    /** Session handshake (§3) on a connected socket; [addr] is the LAN address or [Relay.SHOWN]. */
+    private fun handshake(pc: Pc, sock: Socket, addr: String): Session {
+        val host = addr
+        try {
             sock.soTimeout = 15_000
             val input = DataInputStream(BufferedInputStream(sock.getInputStream(), 64 * 1024))
             val out = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), 64 * 1024))
@@ -599,8 +750,10 @@ class Engine(
             sock.soTimeout = 90_000
             val s = Session(pc, sock, reader, writer, host)
             sessions.put(pc.id, s)?.close()
-            synchronized(config) { pc.rememberHost(host) }
-            config.save()
+            if (host != Relay.SHOWN) {
+                synchronized(config) { pc.rememberHost(host) }
+                config.save()
+            }
             pushStatus()
             return s
         } catch (e: Exception) {
@@ -639,6 +792,26 @@ class Engine(
         private val inbound = HashMap<String, Inbound>()
 
         fun close() = runCatching { socket.close() }
+
+        /**
+         * For a relayed session: check the LAN now and then, and drop the relay once the PC
+         * answers there, so the connection loop reconnects directly (faster, no relay traffic).
+         */
+        fun watchLan() = Thread {
+            while (!socket.isClosed && sessions[pc.id] === this) {
+                Thread.sleep(45_000)
+                if (socket.isClosed) break
+                val hosts = synchronized(config) { pc.hosts.toList() }
+                val found = hosts.any { h ->
+                    runCatching { Socket().use { it.connect(InetSocketAddress(h, pc.port), 1500) }; true }.getOrDefault(false)
+                } || discover(800).any { it.optString("id") == pc.id }
+                if (found) {
+                    Log.i(TAG, "${pc.name} is on the LAN again, leaving the relay")
+                    close()
+                    break
+                }
+            }
+        }.apply { isDaemon = true; name = "lan-watch-${pc.id}" }.start()
 
         fun readLoop() {
             try {

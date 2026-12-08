@@ -5,6 +5,7 @@ pub mod crypto;
 pub mod engine;
 pub mod frame;
 pub mod pcfs;
+pub mod relay;
 pub mod store;
 #[cfg(windows)]
 pub mod sync;

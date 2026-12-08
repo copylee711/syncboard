@@ -56,6 +56,8 @@ pub struct Settings {
     pub fit_clipboard_history: bool,
     /// Let paired devices (TwinFile) browse and change this PC's files.
     pub allow_remote_browse: bool,
+    /// Reach phones through the online relay when they aren't on this LAN (needs a login).
+    pub relay_enabled: bool,
 }
 
 impl Default for Settings {
@@ -75,6 +77,7 @@ impl Default for Settings {
             skip_running_apps: true,
             fit_clipboard_history: false,
             allow_remote_browse: false,
+            relay_enabled: true,
         }
     }
 }
@@ -87,6 +90,18 @@ pub struct Config {
     pub peers: Vec<Peer>,
     #[serde(default)]
     pub settings: Settings,
+    #[serde(default)]
+    pub relay: RelayAccount,
+}
+
+/// The copylee.cn login used for the online relay.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RelayAccount {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// "name · email", for the UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
 }
 
 pub struct Store {
@@ -105,6 +120,7 @@ impl Store {
                 name: default_name(),
                 peers: Vec::new(),
                 settings: Settings::default(),
+                relay: RelayAccount::default(),
             },
         };
         let store = Store { path, config };

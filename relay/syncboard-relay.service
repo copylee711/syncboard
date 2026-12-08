@@ -1,0 +1,24 @@
+[Unit]
+Description=SyncBoard online relay (relay.copylee.cn)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/syncboard-relay/relay.env
+Environment=RELAY_STATE=/var/lib/syncboard-relay/usage.json
+ExecStart=/usr/bin/python3 -u /opt/syncboard-relay/relay.py
+Restart=always
+RestartSec=3
+DynamicUser=yes
+StateDirectory=syncboard-relay
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=256M
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target
