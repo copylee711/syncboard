@@ -641,15 +641,8 @@ fn on_engine_event(app: &AppHandle, ev: Event) {
             }
             let s = st.engine.with_store(|s| s.config.settings.clone());
             if s.phone_notifications && !s.muted_apps.contains(pkg) {
-                let (pkg, skip_running) = (pkg.clone(), s.skip_running_apps);
                 let head = if title.is_empty() { name.clone() } else { format!("{name} · {title}") };
-                let text = text.clone();
-                std::thread::spawn(move || {
-                    if skip_running && pc_app_running(&pkg) {
-                        return;
-                    }
-                    notify::show(&head, &[text.as_str()])
-                });
+                notify::show(head, vec![text.clone()], s.skip_running_apps.then(|| pkg.clone()));
             }
         }
         Event::Sms { peer, from, body, code, source } => on_sms(app, peer, from.as_deref(), body.as_deref(), code.as_deref(), source.as_deref()),
@@ -740,11 +733,8 @@ fn on_sms(app: &AppHandle, peer: &str, from: Option<&str>, body: Option<&str>, c
         Some(b) => b.to_string(),
         None => format!("{who} · 来自{phone}"),
     };
-    let lines: Vec<&str> = [first.as_str(), line2.as_str()].into_iter().filter(|l| !l.is_empty()).collect();
-    let title = title.clone();
-    let lines: Vec<String> = lines.into_iter().map(str::to_owned).collect();
-    // WinRT calls can take a moment; keep them off the event loop.
-    std::thread::spawn(move || notify::show(&title, &lines.iter().map(String::as_str).collect::<Vec<_>>()));
+    let lines = [first, line2].into_iter().filter(|l| !l.is_empty()).collect();
+    notify::show(title, lines, None);
 }
 
 /// `--send <files>` from the Explorer "Send to" menu.

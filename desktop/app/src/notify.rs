@@ -6,7 +6,8 @@
 //! toasts) and puts a Start-menu shortcut carrying it: recent Windows 11 builds accept toasts
 //! for a registry-only ID but never display them.
 
-use std::sync::OnceLock;
+use std::sync::{mpsc, OnceLock};
+use windows::Win32::System::WinRT::{RoActivateInstance, RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::core::HSTRING;
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
@@ -52,7 +53,7 @@ fn shortcut() -> windows::core::Result<()> {
     use windows::core::{Interface, HSTRING, PWSTR};
     use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
     use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemAlloc, IPersistFile, CLSCTX_INPROC_SERVER};
     use windows::Win32::System::Variant::VT_LPWSTR;
     use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
@@ -60,8 +61,6 @@ fn shortcut() -> windows::core::Result<()> {
     let (Some(appdata), Ok(exe)) = (std::env::var_os("APPDATA"), std::env::current_exe()) else { return Ok(()) };
     let lnk = std::path::PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\SyncBoard.lnk");
     unsafe {
-        // May already be initialized on this thread; either way COM is usable.
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         link.SetPath(&HSTRING::from(exe.as_os_str()))?;
         if let Some(dir) = exe.parent() {
@@ -90,16 +89,69 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// Shows a toast with a title and up to two lines of text. Never blocks for long, and
-/// failures (notifications turned off, focus assist) are silent.
-pub fn show(title: &str, lines: &[&str]) {
-    if let Err(e) = try_show(title, lines) {
+type Job = Box<dyn FnOnce() + Send>;
+
+// Keep the apartment alive across notifications. Only owned Rust data crosses
+// the queue, never a WinRT object or a reference to the caller's stack.
+fn dispatch(job: Job) -> Result<(), String> {
+    static WORKER: OnceLock<Result<mpsc::Sender<Job>, String>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let (ready, startup) = mpsc::channel();
+        std::thread::Builder::new().name("notifications".into()).spawn(move || {
+            // This fresh thread owns its MTA initialization and all toast objects.
+            let init = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+            if let Err(e) = init {
+                let _ = ready.send(Err(e.to_string()));
+                return;
+            }
+            let _ = ready.send(Ok(()));
+            for job in rx {
+                job();
+            }
+            unsafe { RoUninitialize() };
+        }).map_err(|e| e.to_string())?;
+        startup.recv().map_err(|e| e.to_string())??;
+        Ok(tx)
+    });
+    worker.as_ref().map_err(Clone::clone)?.send(job).map_err(|e| e.to_string())
+}
+
+pub fn show(title: String, lines: Vec<String>, skip_if_running: Option<String>) {
+    let result = dispatch(Box::new(move || {
+        if skip_if_running.as_deref().is_some_and(crate::pc_app_running) {
+            return;
+        }
+        if let Err(e) = deliver(&title, &lines) {
+            eprintln!("[notify] {e}");
+        }
+    }));
+    if let Err(e) = result {
         eprintln!("[notify] {e}");
     }
 }
 
-/// [`show`], reporting what went wrong.
+// The settings page needs the actual result, including Windows policy errors.
 pub fn try_show(title: &str, lines: &[&str]) -> Result<(), String> {
+    let title = title.to_owned();
+    let lines: Vec<_> = lines.iter().map(|s| s.to_string()).collect();
+    let (tx, rx) = mpsc::channel();
+    dispatch(Box::new(move || {
+        let _ = tx.send(deliver(&title, &lines));
+    }))?;
+    rx.recv().map_err(|e| e.to_string())?
+}
+
+fn document(xml: &str) -> windows::core::Result<XmlDocument> {
+    use windows::core::{Interface, RuntimeName};
+    // #3 crashed dereferencing the cached activation factory in XmlDocument::new.
+    // Ask WinRT to activate directly and release the document on this thread.
+    let doc: XmlDocument = unsafe { RoActivateInstance(&HSTRING::from(XmlDocument::NAME))? }.cast()?;
+    doc.LoadXml(&HSTRING::from(xml))?;
+    Ok(doc)
+}
+
+fn deliver(title: &str, lines: &[String]) -> Result<(), String> {
     if !register() {
         return Err("无法注册通知（写入注册表失败）".into());
     }
@@ -109,8 +161,7 @@ pub fn try_show(title: &str, lines: &[&str]) -> Result<(), String> {
         xml_escape(title)
     );
     let r = (|| -> windows::core::Result<()> {
-        let doc = XmlDocument::new()?;
-        doc.LoadXml(&HSTRING::from(xml))?;
+        let doc = document(&xml)?;
         let toast = ToastNotification::CreateToastNotification(&doc)?;
         let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?;
         // 0 = Enabled; otherwise turned off for this app, for the user, or by policy.
@@ -123,4 +174,30 @@ pub fn try_show(title: &str, lines: &[&str]) -> Result<(), String> {
         notifier.Show(&toast)
     })();
     r.map_err(|e| e.message().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_activations_share_one_worker_and_survive_invalid_xml() {
+        let (tx, rx) = mpsc::channel();
+        for i in 0..100 {
+            let tx = tx.clone();
+            dispatch(Box::new(move || {
+                let xml = if i == 1 { "<toast>" } else { "<toast/>" };
+                let result = document(xml).and_then(|doc| ToastNotification::CreateToastNotification(&doc));
+                tx.send((std::thread::current().id(), result.is_ok())).unwrap();
+            })).unwrap();
+        }
+        drop(tx);
+        let results: Vec<_> = rx.iter().collect();
+        assert_eq!(results.len(), 100);
+        assert_ne!(results[0].0, std::thread::current().id());
+        for (i, (thread, ok)) in results.iter().enumerate() {
+            assert_eq!(*thread, results[0].0);
+            assert_eq!(*ok, i != 1);
+        }
+    }
 }
